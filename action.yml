@@ -1,0 +1,190 @@
+name: 'Sonar Test Suite'
+description: 'Trigger a Sonar test suite run and track its results'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+
+inputs:
+  webhook_url:
+    description: 'Sonar webhook URL (e.g. https://app.sonarapp.io/api/webhooks/suites/abc123)'
+    required: true
+  bearer_token:
+    description: 'Bearer token for Sonar authentication'
+    required: true
+  mode:
+    description: |
+      live     — stream results to the Actions log and fail the job if tests fail.
+      pr-check — set a pending commit status when the run starts, then mark it
+                 green or red when tests complete. The job itself always passes.
+    required: false
+    default: 'live'
+  timeout_minutes:
+    description: 'Maximum minutes to wait for the suite to complete'
+    required: false
+    default: '30'
+  poll_interval_seconds:
+    description: 'Seconds between status polls'
+    required: false
+    default: '15'
+  github_token:
+    description: 'GitHub token used to post commit statuses in pr-check mode (defaults to the built-in GITHUB_TOKEN)'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  suite_run_id:
+    description: 'The Sonar suite run ID'
+    value: ${{ steps.trigger.outputs.suite_run_id }}
+  status:
+    description: 'Final suite status (passed, failed, cancelled, timed_out)'
+    value: ${{ steps.poll.outputs.status }}
+  passed:
+    description: '"true" if the suite passed, "false" otherwise'
+    value: ${{ steps.poll.outputs.passed }}
+
+runs:
+  using: composite
+  steps:
+    # ── 1. Trigger ──────────────────────────────────────────────────────────────
+    - name: Trigger suite run
+      id: trigger
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ inputs.webhook_url }}
+        BEARER_TOKEN: ${{ inputs.bearer_token }}
+      run: |
+        RESPONSE=$(curl -sf \
+          -X POST \
+          -H "Accept: application/json" \
+          -H "Authorization: Bearer $BEARER_TOKEN" \
+          "$WEBHOOK_URL")
+
+        if [ $? -ne 0 ]; then
+          echo "::error::Failed to trigger Sonar suite run. Check your webhook URL and bearer token."
+          exit 1
+        fi
+
+        RUN_ID=$(echo "$RESPONSE" | jq -r '.suite_run_id')
+        if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+          echo "::error::No suite_run_id in response: $RESPONSE"
+          exit 1
+        fi
+
+        echo "suite_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+        echo "Sonar suite run started: $RUN_ID"
+
+    # ── 2. Set pending commit status (pr-check mode only) ───────────────────────
+    - name: Set pending commit status
+      if: ${{ inputs.mode == 'pr-check' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        RUN_ID: ${{ steps.trigger.outputs.suite_run_id }}
+      run: |
+        curl -s -o /dev/null -X POST \
+          -H "Authorization: Bearer $GH_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+          -d "{
+            \"state\": \"pending\",
+            \"context\": \"Sonar Test Suite\",
+            \"description\": \"Suite run in progress…\"
+          }"
+
+    # ── 3. Poll for completion ───────────────────────────────────────────────────
+    - name: Poll for completion
+      id: poll
+      shell: bash
+      timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+      env:
+        WEBHOOK_URL: ${{ inputs.webhook_url }}
+        BEARER_TOKEN: ${{ inputs.bearer_token }}
+        RUN_ID: ${{ steps.trigger.outputs.suite_run_id }}
+        POLL_INTERVAL: ${{ inputs.poll_interval_seconds }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        STATUS_URL="${WEBHOOK_URL}/runs/${RUN_ID}"
+        PREV_STATUS=""
+
+        while true; do
+          RESPONSE=$(curl -sf \
+            -H "Accept: application/json" \
+            -H "Authorization: Bearer $BEARER_TOKEN" \
+            "$STATUS_URL")
+
+          if [ $? -ne 0 ]; then
+            echo "::warning::Failed to fetch run status, retrying…"
+            sleep "$POLL_INTERVAL"
+            continue
+          fi
+
+          STATUS=$(echo "$RESPONSE"   | jq -r '.status')
+          TERMINAL=$(echo "$RESPONSE" | jq -r '.terminal')
+
+          if [ "$MODE" = "live" ] && [ "$STATUS" != "$PREV_STATUS" ]; then
+            echo "Status: $STATUS"
+            PREV_STATUS="$STATUS"
+          fi
+
+          if [ "$TERMINAL" = "true" ]; then
+            PASSED=$(echo "$RESPONSE" | jq -r '.passed')
+
+            if [ "$MODE" = "live" ]; then
+              echo ""
+              echo "=== Sonar Test Suite Results ==="
+              echo "Status: $STATUS"
+
+              TOTAL=$(echo "$RESPONSE"    | jq -r '.summary.total   // empty')
+              if [ -n "$TOTAL" ]; then
+                PASSED_N=$(echo "$RESPONSE" | jq -r '.summary.passed  // "?"')
+                FAILED_N=$(echo "$RESPONSE" | jq -r '.summary.failed  // "?"')
+                SKIPPED=$(echo "$RESPONSE"  | jq -r '.summary.skipped // "?"')
+                echo "Results: $PASSED_N passed, $FAILED_N failed, $SKIPPED skipped ($TOTAL total)"
+              fi
+              echo ""
+            fi
+
+            echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+            echo "passed=$PASSED" >> "$GITHUB_OUTPUT"
+            break
+          fi
+
+          sleep "$POLL_INTERVAL"
+        done
+
+    # ── 4a. Fail the job (live mode only) ────────────────────────────────────────
+    - name: Fail on test failure
+      if: ${{ inputs.mode == 'live' && steps.poll.outputs.passed != 'true' }}
+      shell: bash
+      env:
+        STATUS: ${{ steps.poll.outputs.status }}
+      run: |
+        echo "::error::Sonar test suite $STATUS"
+        exit 1
+
+    # ── 4b. Post final commit status (pr-check mode only) ───────────────────────
+    - name: Post final commit status
+      if: ${{ always() && inputs.mode == 'pr-check' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        PASSED: ${{ steps.poll.outputs.passed }}
+        STATUS: ${{ steps.poll.outputs.status }}
+      run: |
+        if [ "$PASSED" = "true" ]; then
+          GH_STATE="success"
+          DESCRIPTION="All tests passed"
+        else
+          GH_STATE="failure"
+          DESCRIPTION="Suite ${STATUS:-failed}"
+        fi
+
+        curl -s -o /dev/null -X POST \
+          -H "Authorization: Bearer $GH_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+          -d "{
+            \"state\": \"$GH_STATE\",
+            \"context\": \"Sonar Test Suite\",
+            \"description\": \"$DESCRIPTION\"
+          }"

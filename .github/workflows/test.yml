@@ -1,0 +1,102 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
+  mock:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the mock SharkQA server
+        run: |
+          python3 test/mock_server.py 8765 &
+          for _ in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done
+
+      - name: Passing suite (live)
+        id: pass
+        uses: ./
+        with:
+          webhook_url: http://127.0.0.1:8765/api/webhooks/suites/pass
+          bearer_token: secret
+          poll_interval_seconds: '1'
+          comment: 'false'
+
+      - name: Failing suite (live)
+        id: fail
+        continue-on-error: true
+        uses: ./
+        with:
+          webhook_url: http://127.0.0.1:8765/api/webhooks/suites/fail
+          bearer_token: secret
+          poll_interval_seconds: '1'
+          comment: 'false'
+
+      - name: Wrong bearer token
+        id: unauthorized
+        continue-on-error: true
+        uses: ./
+        with:
+          webhook_url: http://127.0.0.1:8765/api/webhooks/suites/pass
+          bearer_token: wrong
+          comment: 'false'
+
+      - name: Silent mode
+        id: silent
+        uses: ./
+        with:
+          webhook_url: http://127.0.0.1:8765/api/webhooks/suites/silent
+          bearer_token: secret
+          mode: silent
+          # A token that can't write anything: silent mode only warns.
+          github_token: none
+
+      - name: Check outputs
+        env:
+          PASS_STATUS: ${{ steps.pass.outputs.status }}
+          PASS_PASSED: ${{ steps.pass.outputs.passed }}
+          PASS_RUN: ${{ steps.pass.outputs.suite_run_id }}
+          PASS_URL: ${{ steps.pass.outputs.results_url }}
+          FAIL_OUTCOME: ${{ steps.fail.outcome }}
+          FAIL_STATUS: ${{ steps.fail.outputs.status }}
+          UNAUTH_OUTCOME: ${{ steps.unauthorized.outcome }}
+          SILENT_RUN: ${{ steps.silent.outputs.suite_run_id }}
+          SILENT_STATUS: ${{ steps.silent.outputs.status }}
+        run: |
+          set -x
+          [ "$PASS_STATUS" = "passed" ]
+          [ "$PASS_PASSED" = "true" ]
+          [ "$PASS_RUN" = "run-1" ]
+          [ "$PASS_URL" = "https://app.sharkqa.com/projects/xyz/test-runs" ]
+          [ "$FAIL_OUTCOME" = "failure" ]
+          [ "$FAIL_STATUS" = "failed" ]
+          [ "$UNAUTH_OUTCOME" = "failure" ]
+          [ "$SILENT_RUN" = "run-1" ]
+          [ "$SILENT_STATUS" = "" ]
+          # Silent mode sends the GitHub callback; the other modes send an empty body.
+          grep -q '/suites/silent {"github_callback":{"repo":"'"$GITHUB_REPOSITORY"'"' requests.log
+          grep -q '"context":"SharkQA Test Suite"' requests.log
+          grep -q '/suites/pass {}' requests.log
+          # The last summary written is the failing run's.
+          grep -q '### ❌ Smoke: failed' "$RUNNER_TEMP/sharkqa_summary.md"
+          grep -q -- '- ❌ Checkout' "$RUNNER_TEMP/sharkqa_summary.md"

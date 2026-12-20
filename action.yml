@@ -1,190 +1,335 @@
-name: 'Sonar Test Suite'
-description: 'Trigger a Sonar test suite run and track its results'
+name: 'SharkQA'
+description: 'Run a SharkQA test suite on your pull requests and report the result as a failed job, a status check or a PR comment'
+author: 'Sharkbyte Inc.'
 branding:
   icon: 'check-circle'
   color: 'blue'
 
 inputs:
   webhook_url:
-    description: 'Sonar webhook URL (e.g. https://app.sonarapp.io/api/webhooks/suites/abc123)'
+    description: 'Webhook URL of the suite trigger, e.g. https://app.sharkqa.com/api/webhooks/suites/abc123'
     required: true
   bearer_token:
-    description: 'Bearer token for Sonar authentication'
+    description: 'Bearer token of the same webhook trigger'
     required: true
   mode:
     description: |
-      live     — stream results to the Actions log and fail the job if tests fail.
-      pr-check — set a pending commit status when the run starts, then mark it
-                 green or red when tests complete. The job itself always passes.
+      live     - print the run's progress and fail the job if a test fails (default).
+      pr-check - set a pending commit status, then mark it passed or failed. The job always passes.
+      silent   - start the suite and finish the job straight away. SharkQA sets the commit
+                 status and posts the PR comment itself when the run ends. Needs a token that
+                 outlives the job (see github_token).
     required: false
     default: 'live'
   timeout_minutes:
-    description: 'Maximum minutes to wait for the suite to complete'
+    description: 'Minutes to wait for the run to finish (live and pr-check)'
     required: false
     default: '30'
   poll_interval_seconds:
-    description: 'Seconds between status polls'
+    description: 'Seconds between status checks (live and pr-check)'
     required: false
     default: '15'
   github_token:
-    description: 'GitHub token used to post commit statuses in pr-check mode (defaults to the built-in GITHUB_TOKEN)'
+    description: |
+      Token for commit statuses and PR comments. Defaults to the job's GITHUB_TOKEN.
+      In silent mode the GITHUB_TOKEN expires when the job ends, before the run does, so pass a
+      fine-grained token or GitHub App token with commit statuses and pull requests write access.
     required: false
     default: ${{ github.token }}
+  comment:
+    description: 'Post the result as a PR comment, updated in place on later runs (live and pr-check)'
+    required: false
+    default: 'true'
+  status_context:
+    description: 'Name of the commit status check'
+    required: false
+    default: 'SharkQA Test Suite'
+  show_edit_link:
+    description: 'Link to the suite in the job summary and PR comment'
+    required: false
+    default: 'false'
+  show_results_link:
+    description: 'Link to the run results in the job summary and PR comment'
+    required: false
+    default: 'true'
 
 outputs:
   suite_run_id:
-    description: 'The Sonar suite run ID'
+    description: 'ID of the suite run'
     value: ${{ steps.trigger.outputs.suite_run_id }}
   status:
-    description: 'Final suite status (passed, failed, cancelled, timed_out)'
+    description: 'Final status: passed, failed, cancelled or timed_out. Empty in silent mode.'
     value: ${{ steps.poll.outputs.status }}
   passed:
-    description: '"true" if the suite passed, "false" otherwise'
+    description: '"true" if the suite passed, otherwise "false". Empty in silent mode.'
     value: ${{ steps.poll.outputs.passed }}
+  results_url:
+    description: 'Link to the run results in SharkQA'
+    value: ${{ steps.poll.outputs.suite_run_url }}
 
 runs:
   using: composite
   steps:
-    # ── 1. Trigger ──────────────────────────────────────────────────────────────
-    - name: Trigger suite run
+    - name: Start the suite
       id: trigger
       shell: bash
       env:
         WEBHOOK_URL: ${{ inputs.webhook_url }}
         BEARER_TOKEN: ${{ inputs.bearer_token }}
+        MODE: ${{ inputs.mode }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        STATUS_CONTEXT: ${{ inputs.status_context }}
+        SHOW_EDIT_LINK: ${{ inputs.show_edit_link }}
+        SHOW_RESULTS_LINK: ${{ inputs.show_results_link }}
       run: |
-        RESPONSE=$(curl -sf \
+        case "$MODE" in
+          live|pr-check|silent) ;;
+          *) echo "::error::Unknown mode '$MODE'. Use live, pr-check or silent."; exit 1 ;;
+        esac
+
+        PR_NUMBER=""
+        if [[ "$GITHUB_REF" == refs/pull/* ]]; then
+          PR_NUMBER="${GITHUB_REF#refs/pull/}"
+          PR_NUMBER="${PR_NUMBER%/merge}"
+        fi
+        # On pull_request events GITHUB_SHA is the merge commit; statuses belong on the head commit.
+        HEAD_SHA=$(jq -r '.pull_request.head.sha // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true)
+        SHA="${HEAD_SHA:-$GITHUB_SHA}"
+        echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+        echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+        if [ "$MODE" = "silent" ]; then
+          BODY=$(jq -cn \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg sha "$SHA" \
+            --arg pr "$PR_NUMBER" \
+            --arg token "$GH_TOKEN" \
+            --arg context "$STATUS_CONTEXT" \
+            --argjson show_edit_link "$( [ "$SHOW_EDIT_LINK" = "true" ] && echo true || echo false )" \
+            --argjson show_results_link "$( [ "$SHOW_RESULTS_LINK" = "true" ] && echo true || echo false )" \
+            '{github_callback: {repo: $repo, sha: $sha, pr_number: $pr, token: $token, context: $context, show_edit_link: $show_edit_link, show_results_link: $show_results_link}}')
+        else
+          BODY='{}'
+        fi
+
+        HTTP_CODE=$(curl -sS -o "$RUNNER_TEMP/sharkqa_trigger.json" -w "%{http_code}" \
           -X POST \
           -H "Accept: application/json" \
+          -H "Content-Type: application/json" \
           -H "Authorization: Bearer $BEARER_TOKEN" \
-          "$WEBHOOK_URL")
+          -d "$BODY" \
+          "$WEBHOOK_URL") || HTTP_CODE="000"
+        RESPONSE=$(cat "$RUNNER_TEMP/sharkqa_trigger.json" 2>/dev/null || true)
 
-        if [ $? -ne 0 ]; then
-          echo "::error::Failed to trigger Sonar suite run. Check your webhook URL and bearer token."
+        if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+          echo "::error::SharkQA didn't start the suite (HTTP $HTTP_CODE): $RESPONSE"
+          echo "::error::Check the webhook_url and bearer_token secrets, and that the suite is active."
           exit 1
         fi
 
-        RUN_ID=$(echo "$RESPONSE" | jq -r '.suite_run_id')
-        if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
-          echo "::error::No suite_run_id in response: $RESPONSE"
+        RUN_ID=$(echo "$RESPONSE" | jq -r '.suite_run_id // empty')
+        if [ -z "$RUN_ID" ]; then
+          echo "::error::SharkQA's response had no suite_run_id: $RESPONSE"
           exit 1
         fi
 
         echo "suite_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-        echo "Sonar suite run started: $RUN_ID"
+        echo "SharkQA suite run started: $RUN_ID"
 
-    # ── 2. Set pending commit status (pr-check mode only) ───────────────────────
     - name: Set pending commit status
-      if: ${{ inputs.mode == 'pr-check' }}
+      if: ${{ inputs.mode == 'pr-check' || inputs.mode == 'silent' }}
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
-        RUN_ID: ${{ steps.trigger.outputs.suite_run_id }}
+        SHA: ${{ steps.trigger.outputs.sha }}
+        STATUS_CONTEXT: ${{ inputs.status_context }}
       run: |
-        curl -s -o /dev/null -X POST \
+        curl -sS -o /dev/null -X POST \
           -H "Authorization: Bearer $GH_TOKEN" \
           -H "Accept: application/vnd.github+json" \
-          "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-          -d "{
-            \"state\": \"pending\",
-            \"context\": \"Sonar Test Suite\",
-            \"description\": \"Suite run in progress…\"
-          }"
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+          -d "$(jq -n --arg context "$STATUS_CONTEXT" '{state: "pending", context: $context, description: "Suite run in progress…"}')" \
+          || echo "::warning::Couldn't set the pending commit status. Give the job 'statuses: write' permission."
 
-    # ── 3. Poll for completion ───────────────────────────────────────────────────
-    - name: Poll for completion
+    - name: Wait for the run
       id: poll
+      if: ${{ inputs.mode != 'silent' }}
       shell: bash
-      timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
       env:
         WEBHOOK_URL: ${{ inputs.webhook_url }}
         BEARER_TOKEN: ${{ inputs.bearer_token }}
         RUN_ID: ${{ steps.trigger.outputs.suite_run_id }}
         POLL_INTERVAL: ${{ inputs.poll_interval_seconds }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         MODE: ${{ inputs.mode }}
+        SHOW_EDIT_LINK: ${{ inputs.show_edit_link }}
+        SHOW_RESULTS_LINK: ${{ inputs.show_results_link }}
       run: |
-        STATUS_URL="${WEBHOOK_URL}/runs/${RUN_ID}"
+        STATUS_URL="${WEBHOOK_URL%/}/runs/${RUN_ID}"
+        POLL_FILE="$RUNNER_TEMP/sharkqa_poll.json"
+        LOGGED_FILE="$RUNNER_TEMP/sharkqa_logged.txt"
+        : > "$LOGGED_FILE"
         PREV_STATUS=""
+        START_TIME=$(date +%s)
+        TIMEOUT_SECONDS=$(( TIMEOUT_MINUTES * 60 ))
 
         while true; do
-          RESPONSE=$(curl -sf \
+          if [ $(( $(date +%s) - START_TIME )) -ge "$TIMEOUT_SECONDS" ]; then
+            echo "status=timed_out" >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "::error::The SharkQA run didn't finish within ${TIMEOUT_MINUTES} minutes."
+            exit 1
+          fi
+
+          HTTP_CODE=$(curl -s -o "$POLL_FILE" -w "%{http_code}" \
             -H "Accept: application/json" \
             -H "Authorization: Bearer $BEARER_TOKEN" \
-            "$STATUS_URL")
-
-          if [ $? -ne 0 ]; then
-            echo "::warning::Failed to fetch run status, retrying…"
+            "$STATUS_URL") || HTTP_CODE="000"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::warning::Couldn't fetch the run status (HTTP $HTTP_CODE); retrying."
             sleep "$POLL_INTERVAL"
             continue
           fi
+          RESPONSE=$(cat "$POLL_FILE")
 
-          STATUS=$(echo "$RESPONSE"   | jq -r '.status')
+          STATUS=$(echo "$RESPONSE" | jq -r '.status')
           TERMINAL=$(echo "$RESPONSE" | jq -r '.terminal')
 
-          if [ "$MODE" = "live" ] && [ "$STATUS" != "$PREV_STATUS" ]; then
-            echo "Status: $STATUS"
-            PREV_STATUS="$STATUS"
+          if [ "$MODE" = "live" ]; then
+            if [ "$STATUS" != "$PREV_STATUS" ]; then
+              echo "Suite status: $STATUS"
+              PREV_STATUS="$STATUS"
+            fi
+            # Print each test once per status it reaches.
+            while IFS=$'\t' read -r TEST_NAME TEST_STATUS; do
+              [ -z "$TEST_NAME" ] && continue
+              KEY="${TEST_STATUS}"$'\t'"${TEST_NAME}"
+              case "$TEST_STATUS" in passed|failed|skipped) ;; *) continue ;; esac
+              grep -Fxq -- "$KEY" "$LOGGED_FILE" && continue
+              printf '%s\n' "$KEY" >> "$LOGGED_FILE"
+              case "$TEST_STATUS" in
+                passed)  echo "  ✅ $TEST_NAME" ;;
+                failed)  echo "  ❌ $TEST_NAME" ;;
+                skipped) echo "  ⏭️  $TEST_NAME" ;;
+              esac
+            done < <(echo "$RESPONSE" | jq -r '.tests[]? | [.name, .status] | @tsv')
           fi
 
           if [ "$TERMINAL" = "true" ]; then
-            PASSED=$(echo "$RESPONSE" | jq -r '.passed')
+            PASSED=$(echo "$RESPONSE"        | jq -r '.passed')
+            SUITE_NAME=$(echo "$RESPONSE"    | jq -r '.suite_name    // empty')
+            SUITE_URL=$(echo "$RESPONSE"     | jq -r '.suite_url     // empty')
+            SUITE_RUN_URL=$(echo "$RESPONSE" | jq -r '.suite_run_url // empty')
+            TOTAL=$(echo "$RESPONSE"         | jq -r '.summary.total   // empty')
+            PASSED_N=$(echo "$RESPONSE"      | jq -r '.summary.passed  // "?"')
+            FAILED_N=$(echo "$RESPONSE"      | jq -r '.summary.failed  // "?"')
+            SKIPPED=$(echo "$RESPONSE"       | jq -r '.summary.skipped // "?"')
+            FAILED_TESTS=$(echo "$RESPONSE"  | jq -r '.tests[]? | select(.status == "failed") | .name')
+
+            case "$STATUS" in
+              passed)    EMOJI="✅" ;;
+              timed_out) EMOJI="⏱️" ;;
+              *)         EMOJI="❌" ;;
+            esac
+            HEADING="$EMOJI ${SUITE_NAME:-SharkQA Test Suite}: $STATUS"
+
+            # The same Markdown goes in the job summary and the PR comment.
+            {
+              echo "### $HEADING"
+              if [ -n "$TOTAL" ]; then
+                echo ""
+                echo "| ✅ Passed | ❌ Failed | ⏭️ Skipped | Total |"
+                echo "| --------- | --------- | ---------- | ----- |"
+                echo "| $PASSED_N | $FAILED_N | $SKIPPED | $TOTAL |"
+              fi
+              if [ -n "$FAILED_TESTS" ]; then
+                echo ""
+                echo "**Failed tests**"
+                while IFS= read -r t; do echo "- ❌ $t"; done <<< "$FAILED_TESTS"
+              fi
+              if [ "$SHOW_EDIT_LINK" = "true" ] && [ -n "$SUITE_URL" ]; then
+                echo ""
+                echo "[View or edit the suite in SharkQA]($SUITE_URL)"
+              fi
+              if [ "$SHOW_RESULTS_LINK" = "true" ] && [ -n "$SUITE_RUN_URL" ]; then
+                echo ""
+                echo "[View the results in SharkQA]($SUITE_RUN_URL)"
+              fi
+            } > "$RUNNER_TEMP/sharkqa_summary.md"
+            cat "$RUNNER_TEMP/sharkqa_summary.md" >> "$GITHUB_STEP_SUMMARY"
 
             if [ "$MODE" = "live" ]; then
               echo ""
-              echo "=== Sonar Test Suite Results ==="
-              echo "Status: $STATUS"
-
-              TOTAL=$(echo "$RESPONSE"    | jq -r '.summary.total   // empty')
-              if [ -n "$TOTAL" ]; then
-                PASSED_N=$(echo "$RESPONSE" | jq -r '.summary.passed  // "?"')
-                FAILED_N=$(echo "$RESPONSE" | jq -r '.summary.failed  // "?"')
-                SKIPPED=$(echo "$RESPONSE"  | jq -r '.summary.skipped // "?"')
-                echo "Results: $PASSED_N passed, $FAILED_N failed, $SKIPPED skipped ($TOTAL total)"
-              fi
-              echo ""
+              echo "=== $HEADING ==="
+              [ -n "$TOTAL" ] && echo "Results: $PASSED_N passed, $FAILED_N failed, $SKIPPED skipped ($TOTAL total)"
+              [ -n "$SUITE_RUN_URL" ] && echo "Results: $SUITE_RUN_URL"
             fi
 
-            echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-            echo "passed=$PASSED" >> "$GITHUB_OUTPUT"
+            echo "status=$STATUS"               >> "$GITHUB_OUTPUT"
+            echo "passed=$PASSED"               >> "$GITHUB_OUTPUT"
+            echo "suite_run_url=$SUITE_RUN_URL" >> "$GITHUB_OUTPUT"
             break
           fi
 
           sleep "$POLL_INTERVAL"
         done
 
-    # ── 4a. Fail the job (live mode only) ────────────────────────────────────────
-    - name: Fail on test failure
-      if: ${{ inputs.mode == 'live' && steps.poll.outputs.passed != 'true' }}
+    - name: Post PR comment
+      if: ${{ always() && inputs.mode != 'silent' && inputs.comment == 'true' && steps.poll.outputs.status != '' && steps.trigger.outputs.pr_number != '' }}
       shell: bash
       env:
-        STATUS: ${{ steps.poll.outputs.status }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
+        STATUS_CONTEXT: ${{ inputs.status_context }}
       run: |
-        echo "::error::Sonar test suite $STATUS"
-        exit 1
+        SUMMARY="$RUNNER_TEMP/sharkqa_summary.md"
+        [ -f "$SUMMARY" ] || exit 0
+        # A hidden marker per status context lets later runs edit the same comment.
+        MARKER="<!-- sharkqa-action:${STATUS_CONTEXT} -->"
+        BODY="$(cat "$SUMMARY")"$'\n\n'"$MARKER"
+        API="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+        AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
 
-    # ── 4b. Post final commit status (pr-check mode only) ───────────────────────
-    - name: Post final commit status
-      if: ${{ always() && inputs.mode == 'pr-check' }}
+        EXISTING=$(curl -s "${AUTH[@]}" "$API/issues/$PR_NUMBER/comments?per_page=100" \
+          | jq -r --arg m "$MARKER" 'if type == "array" then [.[] | select(.body | contains($m)) | .id] | last // empty else empty end')
+
+        PAYLOAD=$(jq -n --arg body "$BODY" '{body: $body}')
+        if [ -n "$EXISTING" ]; then
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH "${AUTH[@]}" "$API/issues/comments/$EXISTING" -d "$PAYLOAD")
+        else
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${AUTH[@]}" "$API/issues/$PR_NUMBER/comments" -d "$PAYLOAD")
+        fi
+        if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
+          echo "::warning::Couldn't post the PR comment (HTTP $CODE). Give the job 'pull-requests: write' permission, or set comment: false."
+        fi
+
+    - name: Set final commit status
+      if: ${{ always() && inputs.mode == 'pr-check' && steps.trigger.outputs.suite_run_id != '' }}
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github_token }}
         PASSED: ${{ steps.poll.outputs.passed }}
         STATUS: ${{ steps.poll.outputs.status }}
+        SHA: ${{ steps.trigger.outputs.sha }}
+        STATUS_CONTEXT: ${{ inputs.status_context }}
+        TARGET_URL: ${{ steps.poll.outputs.suite_run_url }}
       run: |
         if [ "$PASSED" = "true" ]; then
-          GH_STATE="success"
-          DESCRIPTION="All tests passed"
+          STATE="success"; DESCRIPTION="All tests passed"
         else
-          GH_STATE="failure"
-          DESCRIPTION="Suite ${STATUS:-failed}"
+          STATE="failure"; DESCRIPTION="Suite ${STATUS:-failed}"
         fi
-
-        curl -s -o /dev/null -X POST \
+        curl -sS -o /dev/null -X POST \
           -H "Authorization: Bearer $GH_TOKEN" \
           -H "Accept: application/vnd.github+json" \
-          "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-          -d "{
-            \"state\": \"$GH_STATE\",
-            \"context\": \"Sonar Test Suite\",
-            \"description\": \"$DESCRIPTION\"
-          }"
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+          -d "$(jq -n --arg state "$STATE" --arg context "$STATUS_CONTEXT" --arg description "$DESCRIPTION" --arg url "$TARGET_URL" \
+                '{state: $state, context: $context, description: $description} + (if $url != "" then {target_url: $url} else {} end)')" \
+          || echo "::warning::Couldn't set the commit status. Give the job 'statuses: write' permission."
+
+    - name: Fail the job if the suite failed
+      if: ${{ inputs.mode == 'live' && steps.poll.outputs.passed != 'true' }}
+      shell: bash
+      run: |
+        echo "::error::The SharkQA suite didn't pass."
+        exit 1

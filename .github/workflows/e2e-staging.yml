@@ -1,0 +1,28 @@
+name: E2E (staging, temporary)
+
+on:
+  pull_request:
+
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [live, pr-check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: sharkqa
+        uses: ./
+        with:
+          webhook_url: ${{ secrets.STAGING_WEBHOOK_URL }}
+          bearer_token: ${{ secrets.STAGING_BEARER_TOKEN }}
+          mode: ${{ matrix.mode }}
+          status_context: SharkQA e2e (${{ matrix.mode }})
+          show_edit_link: 'true'
+          poll_interval_seconds: '10'
+      - run: echo "status=${{ steps.sharkqa.outputs.status }} passed=${{ steps.sharkqa.outputs.passed }} url=${{ steps.sharkqa.outputs.results_url }}"

@@ -99,7 +99,7 @@ runs:
         echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
 
         if [ "$MODE" = "silent" ]; then
-          BODY=$(jq -n \
+          BODY=$(jq -cn \
             --arg repo "$GITHUB_REPOSITORY" \
             --arg sha "$SHA" \
             --arg pr "$PR_NUMBER" \

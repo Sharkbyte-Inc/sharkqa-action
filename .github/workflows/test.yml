@@ -31,7 +31,7 @@ jobs:
       - name: Start the mock SharkQA server
         run: |
           python3 test/mock_server.py 8765 &
-          for i in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done
+          for _ in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done
 
       - name: Passing suite (live)
         id: pass

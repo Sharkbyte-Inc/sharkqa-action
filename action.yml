@@ -1,4 +1,4 @@
-name: 'SharkQA'
+name: 'SharkQA Test Suite'
 description: 'Run a SharkQA test suite on your pull requests and report the result as a failed job, a status check or a PR comment'
 author: 'Sharkbyte Inc.'
 branding:
